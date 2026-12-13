@@ -1,0 +1,31 @@
+# Python 环境与缓存
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.pytest-user-tmp/
+.coverage
+htmlcov/
+
+# 实验数据库及 SQLite 日志、共享内存文件
+*.db
+*.sqlite
+*.sqlite3
+*.db3
+*-journal
+*-wal
+*-shm
+
+# 本地环境与凭据
+.env
+.env.*
+!.env.example
+*.env
+secrets/
+.secrets/
+secrets.*
+credentials.*
+*.pem
+*.key
+*.pfx
+*.p12
