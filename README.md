@@ -2,7 +2,7 @@
 
 本工程通过独立实验验证 AI Agent 开发中的技术问题。首个实验用 SQLite 跟踪诊断任务、工具调用和审批记录，验证数据库能否防止重复扣减预算、重复领取审批以及跨用户访问。
 
-**第 5.4.8-8 步综合回归**（2026-12-13）已运行四个演示，76 项离线测试全部通过，耗时 2.14 秒。当前等待人工验收，尚未执行 Git 归档。后续各实验使用自己的文档和测试记录。
+**第 5.4.8-8 步综合回归**（2026-12-13）已运行四个演示，76 项离线测试全部通过，耗时 2.14 秒。验收提交已归档为 `sqlite-lab-v1.0.0`。跨电脑恢复环境请使用 `main` 分支，依赖清单在该标签之后加入。
 
 ## 双轨学习
 
@@ -16,6 +16,7 @@ Agent_Learning_Lab/
 ├── .gitignore
 ├── AGENTS.md
 ├── README.md
+├── requirements-dev.txt
 └── 01_database_sql/
     ├── README.md
     ├── schema.sql           四表约束
@@ -30,6 +31,25 @@ Agent_Learning_Lab/
 
 上图只列归档文件。虚拟环境、测试临时目录、缓存和本地实验数据库均由 Git 忽略。详见 [SQLite 实验记录与验收结果](01_database_sql/README.md)。
 
+## 在另一台 Windows 电脑恢复环境
+
+准备 Git 和 Python 3.13（本次使用 3.13.12），使用有权访问私有仓库的 GitHub 账号登录。在 PowerShell 中进入计划存放工程的父目录，执行以下命令。若已克隆，直接在工程根目录从创建虚拟环境开始。
+
+```powershell
+git clone https://github.com/u1306109814-maker/Agent_Learning_Lab.git
+Set-Location .\Agent_Learning_Lab
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe -m pytest .\01_database_sql\tests -q -p no:cacheprovider --basetemp ".pytest-user-tmp/$([guid]::NewGuid())"
+```
+
+如果 `py -3.13` 未找到解释器，请用已安装的 Python 3.13 解释器路径创建环境，例如下方命令。虚拟环境和本地数据库不随 Git 同步。
+
+```powershell
+& "$HOME\AppData\Local\Programs\Python\Python313\python.exe" -m venv .venv
+```
+
 ## 在 Windows PowerShell 中启动
 
 在工程根目录执行。已有 `.venv` 时直接激活并检查环境。
@@ -41,14 +61,6 @@ python -m pytest --version
 ```
 
 本机已验证 Python 3.13.12、SQLite 3.50.4 和 pytest 9.2.0。SQLite 通过 Python 标准库 `sqlite3` 使用。若无法激活，可直接用 `.\.venv\Scripts\python.exe` 替换命令中的 `python`。
-
-仅在首次配置且没有 `.venv` 时，使用本机已安装的 Python 3.13.12 创建环境并安装 pytest。
-
-```powershell
-& "$HOME\AppData\Local\Programs\Python\Python313\python.exe" -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install pytest==9.2.0
-```
 
 激活后运行 `python` 进入交互解释器，用 `exit()` 退出。结束学习时执行 `deactivate` 退出虚拟环境。
 
