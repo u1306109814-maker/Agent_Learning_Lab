@@ -4,6 +4,8 @@
 
 **第 5.4.8-8 步综合回归**（2026-12-13）已运行四个演示，76 项离线测试全部通过，耗时 2.14 秒。验收提交已归档为 `sqlite-lab-v1.0.0`。跨电脑恢复环境请使用 `main` 分支，依赖清单在该标签之后加入。
 
+**第 5.5.8-1 步 PostgreSQL 综合验收**（2026-12-14）已在 PostgreSQL 17.12 逐个复现七个实验。回归共 104 项通过，含 SQLite 离线 76 项、PostgreSQL 真实集成 23 项及离线重试策略 5 项。归档准备见[交接记录](docs/交接记录.md)。
+
 ## 双轨学习
 
 - **Agent_Learning_Lab** 用小实验验证单项技术，记录操作方法和结论。
@@ -11,29 +13,25 @@
 
 ## 目录与学习内容
 
+[PostgreSQL 连接与事务实验](02_postgresql/README.md) · [交接记录](docs/交接记录.md)
+
 ```text
 Agent_Learning_Lab/
 ├── .gitignore
 ├── AGENTS.md
 ├── README.md
 ├── requirements-dev.txt
-└── 01_database_sql/
-    ├── README.md
-    ├── schema.sql           四表约束
-    ├── database.py          连接、外键与初始化
-    ├── crud.py              增删改查、JOIN 与分组
-    ├── index_demo.py        联合索引与查询计划
-    ├── transaction_demo.py  预算预留与回滚
-    ├── concurrency_demo.py  并发竞争与审批领取
-    ├── security_demo.py     参数绑定、排序白名单与用户隔离
-    └── tests/               五个离线测试模块
+├── .vscode/settings.json   Windows 工作区解释器配置
+├── 01_database_sql/        SQLite 实验及离线测试
+├── 02_postgresql/          PostgreSQL 七个实验及测试
+└── docs/交接记录.md
 ```
 
-上图只列归档文件。虚拟环境、测试临时目录、缓存和本地实验数据库均由 Git 忽略。详见 [SQLite 实验记录与验收结果](01_database_sql/README.md)。
+虚拟环境、测试临时目录、缓存和本地实验数据库均由 Git 忽略。各阶段的结构及验收见 [SQLite 实验](01_database_sql/README.md)和 [PostgreSQL 实验](02_postgresql/README.md)。
 
 ## 在另一台 Windows 电脑恢复环境
 
-准备 Git 和 Python 3.13（本次使用 3.13.12），使用有权访问私有仓库的 GitHub 账号登录。在 PowerShell 中进入计划存放工程的父目录，执行以下命令。若已克隆，直接在工程根目录从创建虚拟环境开始。
+准备 Git 和 Python 3.13 或 3.12，使用有权访问私有仓库的 GitHub 账号登录。在 PowerShell 中进入计划存放工程的父目录。若已克隆，直接在工程根目录从创建虚拟环境开始。
 
 ```powershell
 git clone https://github.com/u1306109814-maker/Agent_Learning_Lab.git
@@ -41,10 +39,11 @@ Set-Location .\Agent_Learning_Lab
 py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe -m pip check
+New-Item -ItemType Directory -Force .pytest-user-tmp | Out-Null
 .\.venv\Scripts\python.exe -m pytest .\01_database_sql\tests -q -p no:cacheprovider --basetemp ".pytest-user-tmp/$([guid]::NewGuid())"
 ```
 
-如果 `py -3.13` 未找到解释器，请用已安装的 Python 3.13 解释器路径创建环境，例如下方命令。虚拟环境和本地数据库不随 Git 同步。
+示例使用 Python 3.13。如果本机用 3.12，可改为 `py -3.12 -m venv .venv`。没有 Python Launcher 时，直接使用本机解释器路径，例如下方命令。虚拟环境和本地数据库不随 Git 同步。
 
 ```powershell
 & "$HOME\AppData\Local\Programs\Python\Python313\python.exe" -m venv .venv
@@ -60,7 +59,7 @@ python -c "import sys, sqlite3; print(sys.executable); print(sys.version); print
 python -m pytest --version
 ```
 
-本机已验证 Python 3.13.12、SQLite 3.50.4 和 pytest 9.2.0。SQLite 通过 Python 标准库 `sqlite3` 使用。若无法激活，可直接用 `.\.venv\Scripts\python.exe` 替换命令中的 `python`。
+本轮验收使用 Python 3.12.14、SQLite 3.53.1、pytest 9.2.0 和 Psycopg 3.3.10（binary）。当前基础解释器来自 Codex 运行时缓存，换电脑或基础解释器路径发生变化时，使用当地可用解释器重建 `.venv`。Windows VS Code 工作区设置引用相对路径 `.venv/Scripts/python.exe`。SQLite 通过标准库 `sqlite3` 使用。若无法激活，可直接调用 `.\.venv\Scripts\python.exe`。
 
 激活后运行 `python` 进入交互解释器，用 `exit()` 退出。结束学习时执行 `deactivate` 退出虚拟环境。
 
@@ -78,11 +77,17 @@ python -m pytest --version
 
 仅当需要持久化练习库时，运行 `.\.venv\Scripts\python.exe .\01_database_sql\database.py`。它会创建或补齐 `01_database_sql/agent.db` 的表。基础 CRUD 未指定路径时会访问这个文件。
 
+## PostgreSQL 集成测试
+
+SQLite 的 76 项测试离线运行。PostgreSQL 套件单独运行，需要 PostgreSQL 17 实验库、`AGENT_LAB_PG_TEST=1` 和进程环境变量 `PGPASSWORD`。详见[环境配置及测试命令](02_postgresql/README.md#postgresql-集成测试)。
+
+第 5.5.6 节使用 Windows `spawn` 进程验证预算预留、重复调用及审批执行准入。详见[多进程实验说明](02_postgresql/README.md#第-556-节--多进程预算及审批并发验证)。
+
 ## 能力边界
 
 当前成果是学习实验，尚不具备生产级 Agent 数据库服务所需的完整认证、授权、迁移和故障恢复能力。数据库事务能保护预留记录，无法单独保证外部工具恰好执行一次。
 
-后续学习 PostgreSQL 时，需要重新验证行锁竞争、事务隔离、失败重试、时间类型和执行计划。SQLite 的单文件写入限制和实测耗时不能直接套用。详见 [实验文档中的 PostgreSQL 对照](01_database_sql/README.md#postgresql-学习对照)。
+PostgreSQL 阶段已完成连接、CRUD、事务与并发验证。角色与权限管理仅完成理论学习。下一阶段学习 SQLAlchemy 时，可在独立学习目录里对照现有 Psycopg 的事务边界，沿用预算、审批和回滚的验收预期。详细限制与衔接见 [PostgreSQL 实验说明](02_postgresql/README.md)。
 
 ## 实验管理
 
