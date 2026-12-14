@@ -1,4 +1,177 @@
-# SQLAlchemy 基础连接实验
+# SQLAlchemy 同步与异步实验
+
+## 第 5.6.7-3 步 · Repository 工程实践
+
+四个 Repository 按方法接收调用方传入的 AsyncSession。用户、任务、审批及工具记录查询可以返回 ORM 对象供 Service 内部使用。DiagnosisService 在 Session 关闭前提取普通字典，任务不存在时返回 `None`。参见 [repositories.py](repositories.py) 和 [services.py](services.py)。
+
+ToolExecutionService 为每次调用建立独立事务，在同一 Session 内依次领取审批、原子扣减预算、创建工具预留并 flush。退出事务上下文后才返回 `record_id` 和 `remaining_budget`。保存成功结果使用独立短事务，找不到原工具记录时返回 `None`。上一步的异步并发演示复用这些数据库操作。
+
+`ApprovalUnavailable` 和 `NoBudget` 会让事务回滚。只有 INSERT 阶段收到 SQLSTATE `23505` 且约束名为 `uq_tool_calls_task_call` 时才转为 `DuplicateToolCall`。提交异常原样传播，调用方仍需区分提交结果未知的情况。
+
+在工程根目录沿用本机 `PGPASSWORD` 后运行。
+
+```powershell
+$env:AGENT_LAB_PG_TEST = "1"
+.\.venv\Scripts\python.exe .\03_sqlalchemy\repository_demo.py
+.\.venv\Scripts\python.exe -m pytest .\03_sqlalchemy\tests\test_repository.py -q -p no:cacheprovider --basetemp ".pytest-user-tmp/$([guid]::NewGuid())"
+```
+
+| 验证项 | PostgreSQL 17.12 实测结果 |
+| --- | --- |
+| 查询和普通数据 | 四个 Repository 均可读取种子数据，任务字典在 Session 关闭后可读取和 JSON 序列化。缺失任务返回 `None`。 |
+| 联合事务与结果保存 | 审批进入 executing，预算 5 → 4，新增 1 条 reserved。另开事务保存 `{"value": 7}` 后记录变为 success，预算仍为 4。 |
+| 失败回滚 | 审批与任务不匹配、预算为 0、工具调用编号重复三组均恢复到各自的初始状态。相同 SQLSTATE 23505 的主键冲突保留原始 IntegrityError。 |
+| 共享 Service 并发 | Barrier 放行 4 个持有独立 Session 和数据库连接的协程。2 个成功、2 个预算不足，预算 2 → 0，新建 2 条 reserved。仅成功者的审批进入 executing。 |
+| 事务边界 | 同一调用的 Repository 共用一个 Session。调用方执行 flush 后，独立 Session 看不到未提交记录。调用方关闭 Session 后该记录已回滚。 |
+
+演示 6 个场景和新增 7 项真实集成测试共使用 13 个独立 UUID Schema，均已清理。实验结束时无遗留异步任务，释放前后借出数和释放后原池空闲数均为 0。原有 139 项全部通过，累计 **146 通过，0 失败，0 跳过**，其中真实集成 64 项、离线 82 项。
+
+结果保存用现有模型记录成功状态，调用方负责确认业务结果。该实验的范围限于数据库预留和结果持久化。真实工具执行、工具状态机、请求鉴权与提交结果未知后的恢复流程属于独立问题。
+
+## 第 5.6.6-4 步 · 异步并发安全
+
+[演示程序](async_concurrency_demo.py)和[专项测试](tests/test_async_concurrency.py)复用上一步的 ORM、连接配置及 `run_experiment`。2026-12-14 在 Windows、Python 3.13.12、SQLAlchemy 2.0.59、Psycopg 3.3.10 和 PostgreSQL 17.12 上验证。
+
+在工程根目录用 PowerShell 运行。沿用本机 `PGPASSWORD`，真实测试需启用集成开关。仅验证离线模拟写入时，在专项命令末尾追加 `-k offline`，无需数据库密码。
+
+```powershell
+$env:AGENT_LAB_PG_TEST = "1"
+.\.venv\Scripts\python.exe .\03_sqlalchemy\async_concurrency_demo.py
+.\.venv\Scripts\python.exe -m pytest .\03_sqlalchemy\tests\test_async_concurrency.py -q -rs -p no:cacheprovider --basetemp ".pytest-user-tmp/$([guid]::NewGuid())"
+```
+
+| 实验与入口 | 同步方式和实测结果 |
+| --- | --- |
+| 1 · `isolation` | Barrier 放行 10 个协程，每个使用自己的 Session。Event 等到 3 个不同 PostgreSQL 后端同时在事务内，峰值为 3。结束后重新取得全部 3 个许可。 |
+| 2 · `budget` | 条件 UPDATE 只扣 running 且预算大于 0 的任务。10 个请求有 3 个提交，RETURNING 分别得到 2、1、0，另 7 个预算不足。最终预算 0，预留 3 条。获胜顺序可变。 |
+| 3 · `duplicates`、`approvals` | 10 个相同请求仅 1 个提交，9 个命中 23505 和 uq_tool_calls_task_call，预算 10 → 9。错误任务不能领取审批，4 个合法请求仅 1 个将 approved 改为 executing。 |
+| 4 · `joint` | 按审批、任务、工具记录的固定顺序写入。成功组预算 5 → 4，新增 1 条。零预算组恢复 approved。冲突组预算从 4 扣至 3 后恢复 4，保留原记录，审批恢复 approved。 |
+| 5 · `statement_timeout`、`lock_timeout` | SET LOCAL 限时 150 ms。长查询触发 57014，预算恢复 5。持锁协程确认加锁后才让另一事务更新，触发 55P03，审批回滚，后续独立事务可扣至 4。 |
+| 6 · `user_cancel`、`client_timeout` | UPDATE 返回 4 后主动取消，工作协程向调用方传播 CancelledError，许可可重取。另一组在长查询期间触发 250 ms 客户端期限，外层收到 TimeoutError。两组预算均恢复 5。 |
+| 7 · `commit_recovery`、`tool_recovery` | 提交前失败留下预算 5、记录 0。真实提交后模拟响应丢失，反复核对仍为预算 4、记录 1。两个模拟写请求各产生一次副作用，响应未知时不退款，保存失败只重试保存。 |
+
+### 如何判断结果
+
+- `factory.begin()` 统一提交或回滚，辅助函数不提交。只有退出事务后才返回预留成功。`remaining is None` 表示没有匹配行。本实验预先确认 T001 存在且运行中，因此可判为预算不足。
+- 使用新 Session 按原任务、工具调用编号和参数核对。单次查无记录保持 UNKNOWN，参数不符返回 MISMATCH，匹配只确认已提交预留。三者都不授权重放工具。响应丢失在应用层注入，未断开数据库网络。UNKNOWN 仅用于实验决策，工具记录仍为 reserved，未实现持久化恢复或外部写入恰好一次保证。
+- 每个场景在独立 UUID Schema 中运行。同步准备和清理位于事件循环外，异步 Engine 在同一 Selector 循环内创建和释放。TaskGroup 等待子任务退出，异步场景设 25 秒保护期限，取消后的清理可能额外耗时。
+- 超时及取消后的探测值 `(0, 1, 0, 5)` 依次为借出连接数、SELECT 1 结果、本轮锁等待数和重新锁定后读取的预算。连接池输出 `(0, 0, 0)` 依次为释放前借出数、释放后借出数和空闲数。
+
+本轮 11 个演示场景和 11 项真实专项测试共清理 22 个 UUID Schema，无遗留协程或借出连接。另有 1 项离线故障注入测试。原有 127 项回归通过，累计 **139 项通过，0 失败，0 跳过**，其中真实集成 57 项、离线 82 项。
+
+## 第 5.6.5-4 步 · 异步数据库访问
+
+[异步演示](async_session_demo.py)和[六项测试](tests/test_async_session.py)使用现有 PostgreSQL 17.12。2026-12-14 实测环境为 Windows、Python 3.13.12、SQLAlchemy 2.0.59、Psycopg 3.3.10。未新增依赖。
+
+### 本步复现
+
+在工程根目录执行。CLI 复用已有密码读取逻辑。测试需要在当前进程中安全提供 `PGPASSWORD` 并启用集成开关。不要将密码写入命令或仓库。未启用开关时跳过集成测试，启用但缺少密码时报告配置错误。
+
+```powershell
+.\.venv\Scripts\python.exe .\03_sqlalchemy\async_session_demo.py
+$env:AGENT_LAB_PG_TEST = '1'
+.\.venv\Scripts\python.exe -m pytest .\03_sqlalchemy\tests\test_async_session.py -q -rs -p no:cacheprovider --basetemp ".pytest-user-tmp/$([guid]::NewGuid())"
+foreach ($suite in '01_database_sql','02_postgresql','03_sqlalchemy') {
+    .\.venv\Scripts\python.exe -m pytest ".\$suite\tests" --ignore=03_sqlalchemy/tests/test_async_session.py -q -rs -p no:cacheprovider --basetemp ".pytest-user-tmp/$([guid]::NewGuid())"
+    if ($LASTEXITCODE -ne 0) { throw "回归失败 $suite" }
+}
+```
+
+专项 6 项（1.57 秒），原 SQLite 76 项（2.32 秒）、PostgreSQL 及离线策略 28 项（6.69 秒）、原 SQLAlchemy 17 项（4.20 秒）。分组执行累计 **127 项通过，0 失败，0 跳过**。下文此前章节的测试数为各阶段的历史读数。
+
+### 本步连接与事务边界
+
+1. 同步入口 `run_experiment` 通过 `orm_model_demo.experiment_schema` 创建独立 UUID Schema，复用已有四表及配置。只传入 URL 对象和 Schema 名，不向事件循环传入同步连接。
+2. 每组调用一次 `asyncio.run`。Windows 在本次运行中使用 Selector 事件循环，兼容 Psycopg 异步连接。循环内用 `create_async_engine` 和 `postgresql+psycopg` 创建独立连接池，显式使用 READ COMMITTED 和相同的 Schema 映射。每组初始化 T001、预算 5、一条 read 工具记录和审批记录。
+3. `async_sessionmaker(engine, expire_on_commit=False)` 统一创建 Session。普通上下文负责关闭 Session，未提交修改随之回滚。`factory.begin()` 正常退出提交，异常退出回滚。联合事务的辅助函数只执行条件 UPDATE 和登记记录，业务异常在上下文外捕获。
+4. SQL 监测通过 `engine.sync_engine` 的公开 `after_cursor_execute` 事件记录成功执行的语句类型。每个观察窗口在 finally 中解除监听并用 `event.contains` 核验。失败的隐式 I/O 用异常类型验证。
+5. 在同一循环内通过 finally 执行 `await engine.dispose()`。循环退出后，同步清理本轮 Schema，再由独立连接确认删除。CLI 和测试分别核验了 6 个 Schema。每组释放前借出数、释放后原池借出数与闲置数均为 0。
+
+### 哪些操作需要 await
+
+| 操作 | 示例 |
+| --- | --- |
+| 使用 async with | `factory()`、`factory.begin()` |
+| 需要 await | `session.get()`、`scalars()`、`scalar()`、`execute()`、`flush()`、`commit()`、`delete()`、`refresh()`、`engine.dispose()` |
+| 直接调用或赋值 | 构造 ORM 对象、`session.add()`、修改已加载属性、构造 select、`inspect()` |
+| 普通结果接口 | `rows = await session.scalars(stmt)` 后直接使用 `rows.all()`、`one()` 或 `one_or_none()`，本实验使用缓冲结果 |
+
+### 六组实测结果
+
+| 函数 | 观察结果 |
+| --- | --- |
+| `connections` | SELECT 1 返回 1，数据库为 agent_lab，实际驱动为 psycopg.AsyncConnection。两个独立 Session 先后复用同一驱动连接（本次后端 PID 756），各自关闭后借出数为 0。 |
+| `crud` | 新增无子记录的 T002，默认预算 8。按主键和 pending 状态都查到它，改为 completed 后重新读取成功，删除后读取为 None。写入顺序 INSERT → UPDATE → DELETE，T001 仍为 running。 |
+| `transactions` | 未提交时事务内读到 4，关闭后恢复 5。自动提交后为 4。条件 UPDATE RETURNING 得到 3 后、登记前注入异常，回滚后为 4，仍只有 read。成功分支 UPDATE → INSERT，提交后为 3，read 和 inspect 均为 reserved。 |
+| `implicit_io` | 已绑定对象访问未加载关系、提交后访问过期预算，分别得到 MissingGreenlet。禁用提交过期后读预算 5，追加 0 条 SQL。关闭 Session 后读未加载关系得到 DetachedInstanceError。 |
+| `loading` | selectinload 在等待 scalars 期间执行两次 SELECT。另一 Session 显式 refresh 关系也执行两次 SELECT。两种方式都读到 read，随后访问追加 0 条 SQL。独立写事务提交 3 后，显式刷新普通预算字段执行一次 SELECT，读数从 5 变为 3。 |
+| `export_detail` | get_task_detail 返回 T001、running、预算 5 和 read/reserved 的普通字典。未知任务返回 None。关闭后借出数为 0，JSON 往返一致，序列化追加 0 条 SQL。 |
+
+禁用提交过期只能保留已加载的值，不能加载未读取的关系，也不保证值始终最新。需要关联数据时提前加载或显式刷新。以上连接复用、查询次数为当前版本和数据规模的观察结果。范围限于顺序访问，未验证共享 Session 的并发操作或取消恢复。
+
+## 第 5.6.4-4 步 · Session、事务与对象生命周期
+
+[实验脚本](session_demo.py)和[七项集成测试](tests/test_session.py)复用 `orm_model_demo.experiment_schema`、原 Engine 工厂和四张 ORM 表。每组在独立 UUID Schema 中初始化 T001（running，预算 5）及一次 read 调用，使用绑定到 READ COMMITTED 的 `sessionmaker`。下方旧章节的解释器版本和测试数仅对应当时的验收环境。
+
+### 复现
+
+本机 2026-12-14 实测 Python 3.13.12、SQLAlchemy 2.0.59、Psycopg 3.3.10（Python 实现配合 libpq）、PostgreSQL 17.12。使用已有 `agent_lab`，不需要改动容器或权限。在工程根目录运行。CLI 未设置 `PGPASSWORD` 时可在终端隐藏输入，测试沿用 `postgres_password` 夹具，需通过可信方式向当前进程提供 `PGPASSWORD`。
+
+```powershell
+.\.venv\Scripts\python.exe .\03_sqlalchemy\session_demo.py
+$env:AGENT_LAB_PG_TEST = '1'
+.\.venv\Scripts\python.exe -m pytest .\03_sqlalchemy\tests\test_session.py -q -rs -p no:cacheprovider --basetemp ".pytest-user-tmp/$([guid]::NewGuid())"
+```
+
+未开集成开关时测试会跳过。启用后缺少密码会报错。下列回归命令对应当时的同步实验版本。当前版本请使用文首异步实验的回归命令。
+
+```powershell
+foreach ($suite in '01_database_sql','02_postgresql','03_sqlalchemy') {
+    .\.venv\Scripts\python.exe -m pytest ".\$suite\tests" --ignore=03_sqlalchemy/tests/test_session.py -q -rs -p no:cacheprovider --basetemp ".pytest-user-tmp/$([guid]::NewGuid())"
+    if ($LASTEXITCODE -ne 0) { throw "回归失败 $suite" }
+}
+```
+
+### 七项实验的读数
+
+1. **事务边界**。普通 `with factory()` 中刷新后本事务读到 4，退出未提交，其他 Session 读到 5。手动提交后为 3，`with factory.begin()` 正常退出后为 2。最后将预算改为 1，记录到 UPDATE、SELECT 且确实读到 1 后才注入异常。自动回滚后仍为 2。每条路径退出后对象都已脱离，池中借出连接数为 0。
+2. **刷新与可见性**。先回滚再提交，两条分支各自打开 A、B 两个 Session，起点均为 5。属性赋值时没有 SQL，显式 flush 产生一次 UPDATE。随后 A 查标量列为 4，B 普通查询为 5。A 回滚时 B 再查为 5，A 提交时 B 再查为 4。每条分支均记录一次 UPDATE 和三次 SELECT。
+3. **自动刷新**。默认 ORM 查询触发 UPDATE → SELECT，当前查询返回 4，独立事务仍读到 5。回滚后另开 Session，在 `no_autoflush` 内先 SELECT 得到 5，commit 仍发出 UPDATE，独立读取为 4。
+4. **失败后恢复**。负预算在 ORM 查询触发 autoflush 时违反 `ck_diagnosis_tasks_budget`，得到 `IntegrityError` 和 SQLSTATE `23514`。此时再查询得到 `PendingRollbackError`。原 Session 显式 rollback 后，refresh 发出一次 SELECT，对象、本事务标量查询和独立查询均为 5。
+5. **Identity Map**。A 保留强引用，前两次 get 得到同一实例，分别执行 1、0 次 SELECT。B 使用另一个实例提交 3 后，A 属性仍为 5，再次 get 仍是原对象，未发 SQL。refresh 追加一次 SELECT 后为 3。READ COMMITTED 只能影响实际发出的查询。
+6. **五种对象状态**。使用无子记录的 T002 单独验证，见下表。对象状态来自 `inspect()`，每行的可见性均由新 Session 查询主键列确认。
+7. **提交过期与脱离**。五个场景各用独立 Session，见下表。读取关系之前先检查是否已加载，避免观察动作提前触发 SQL。
+
+| T002 观察点 | 对象状态 | 独立 Session 可见 |
+| --- | --- | --- |
+| 刚创建 | Transient | 否 |
+| add | Pending | 否 |
+| 插入 flush | Persistent | 否 |
+| 插入 commit | Persistent | 是 |
+| close | Detached | 是 |
+| 新 Session 重新读取后删除并 flush | Deleted | 是 |
+| 删除 rollback | Persistent | 是 |
+| 再次删除并 commit | Detached | 否 |
+
+Persistent 表示对象已经在 Session 中具有持久化身份。插入 flush 后仍可回滚，只有提交后其他事务才看得到新增行。
+
+| 场景 | 条件 | 实测 |
+| --- | --- | --- |
+| A | 过期，Session 仍打开 | 提交后访问预算，追加 1 次 SELECT 得到 5 |
+| B | 过期，关闭前未重载 | 访问预算触发 DetachedInstanceError |
+| C | 不过期，未加载关系 | 脱离后预算为 5，访问 tool_calls 触发 DetachedInstanceError |
+| D | 不过期，selectinload | 预加载共 2 次 SELECT，关闭后可读 read，追加 0 条 SQL |
+| E | 在 Session 内建立普通字典 | 关闭后 JSON 往返一致，包含 T001、running、预算 5 和 read/reserved，追加 0 条 SQL |
+
+### 测量边界与清理
+
+`trace_sql` 在当前实验 Engine 的公开 `after_cursor_execute` 事件中只记录成功执行的 SQL 类型，退出即移除。窗口内可能有两个 Session，读数按调用顺序解释。事务控制不计入 SQL 列表，失败语句用真实异常和 SQLSTATE 核验。标量查询直接读字段，Identity Map 实验才专门比较 Python 对象。
+
+CLI 和测试各自创建并独立确认删除 7 个 UUID Schema。退出时检查借出数，原 Engine 释放后检查原池借出和闲置数均为 0。没有按前缀批量清理或级联删除。进程被强制终止或数据库断连时，清理可能中断。
+
+专项 7 项（1.15 秒），原 SQLite 76 项（2.00 秒）、PostgreSQL 及离线策略 28 项（5.82 秒）、原 SQLAlchemy 10 项（3.32 秒）。累计 **121 项通过，0 项跳过**。
+
+## 第 5.6.2-1 步 · 基础连接
 
 第 5.6.2-1 步通过 SQLAlchemy 2.x 连接既有 PostgreSQL 实验库，验证查询和资源释放。
 
