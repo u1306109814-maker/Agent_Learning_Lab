@@ -287,12 +287,12 @@ async def run_async(url, schema, experiment):
         factory = async_sessionmaker(engine, expire_on_commit=False)
         await seed(factory)
         result = await experiment(factory, engine)
-        borrowed = pool.checkedout()
     finally:
+        borrowed = pool.checkedout()
         await engine.dispose()
-    resources = (borrowed, pool.checkedout(), pool.checkedin())
-    if resources != (0, 0, 0):
-        raise AssertionError(f"连接未释放：{resources}")
+        resources = (borrowed, pool.checkedout(), pool.checkedin())
+        if resources != (0, 0, 0):
+            raise AssertionError(f"连接未释放：{resources}")
     return result, resources
 
 
@@ -300,11 +300,15 @@ def run_experiment(password, experiment):
     """在 asyncio.run 外复用已有同步建表和清理逻辑，仅向异步端传 URL 与 Schema。"""
     # Windows 下 Psycopg 异步连接使用 Selector，避免改变进程的全局策略。
     loop_factory = asyncio.SelectorEventLoop if sys.platform == "win32" else None
-    with orm.experiment_schema(password) as (sync_engine, schema):
-        result, resources = asyncio.run(
-            run_async(sync_engine.url, schema, experiment), loop_factory=loop_factory
-        )
-    orm.verify_schema_removed(password, schema)
+    schema = None
+    try:
+        with orm.experiment_schema(password) as (sync_engine, schema):
+            result, resources = asyncio.run(
+                run_async(sync_engine.url, schema, experiment), loop_factory=loop_factory
+            )
+    finally:
+        if schema is not None:
+            orm.verify_schema_removed(password, schema)
     return result, resources, schema
 
 

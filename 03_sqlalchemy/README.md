@@ -1,5 +1,50 @@
 # SQLAlchemy 同步与异步实验
 
+## 第 5.6.9-1 步 · 综合审查与回归
+
+2026-12-15 综合回归共 **153 项通过，0 失败，0 跳过**。其中 SQLite 76 项，PostgreSQL 28 项，SQLAlchemy 49 项。SQLAlchemy 套件包括 7 项真实 Alembic 测试和 1 项离线故障注入。全工程真实集成 71 项、离线 82 项。运行命令见 [根目录全量回归](../README.md#全量回归)。
+
+| 审查范围 | 验收结论 |
+| --- | --- |
+| ORM 与迁移 | 四表的字段、关系及数据库约束与初始迁移对应。升级、回退及再次升级仅触及绑定的 UUID Schema。 |
+| Engine、Session 与并发 | 共享的是 Engine 及 Session 工厂，每个并发任务建立独立 Session。事务作用域归还连接，Engine 释放原池。 |
+| Repository 与 Service | Repository 接收 Session 参数。Service 依次领取审批、扣减预算、预留调用，在提交后交付结果。唯一冲突按 SQLSTATE 和约束名识别。 |
+| 超时、取消与恢复 | 集成测试检查回滚、连接归还和取消传播。模拟提交响应丢失使用独立 Session 核对记录，模拟工具写入保持原执行次数。 |
+
+修复了异步演示抛出异常时跳过清理**验证**的问题。现在异常路径也检查原连接池并独立验证 Schema 已移除。已有事务测试加入故障注入，确认原始异常传播、池归零、Schema 删除。
+
+依赖版本见 [requirements-dev.txt](../requirements-dev.txt)，`pip check` 已通过。带真实 PostgreSQL 的回归沿用 `AGENT_LAB_PG_TEST=1`、`PGPASSWORD` 和 Windows Selector 循环。迁移使用同步 Engine，能力限于实验 Schema 的单线迁移。工具执行及故障恢复使用模拟副作用，尚未验证真实 MCP 或网络中断。
+
+## 第 5.6.8-3 步 · Alembic 迁移实验
+
+实测使用 Alembic 1.20.1、SQLAlchemy 2.0.59、Psycopg 3.3.10 和 PostgreSQL 17.12。工程根目录的开发依赖已固定版本。运行前沿用现有 PostgreSQL 配置及 `PGPASSWORD`。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe .\03_sqlalchemy\migration_demo.py
+$env:AGENT_LAB_PG_TEST = "1"
+.\.venv\Scripts\python.exe -m pytest .\03_sqlalchemy\tests\test_migration.py -q -p no:cacheprovider --basetemp ".pytest-user-tmp/$([guid]::NewGuid())"
+```
+
+[初始迁移 0001](migration_lab/versions/0001_initial.py)固定声明四张业务表、外键、唯一约束、CHECK、JSONB 和诊断任务索引。[迁移 0002](migration_lab/versions/0002_add_task_version.py)只为任务表新增 `version INTEGER NOT NULL DEFAULT 1`，回退时删除该列。两条 revision 构成 `base → 0001 → 0002`。
+
+实际生成命令为 `python .\03_sqlalchemy\migration_demo.py --generate-version`，内部调用 `command.revision(..., autogenerate=True)`，等价于 `revision --autogenerate`。操作白名单要求只增加和删除 `diagnosis_tasks.version`。生成的脚本只有这两项变更，审查后将两处 UUID Schema 字面量改为 `op.get_context().version_table_schema` 并调整了排版。仓库已有 0002，演示入口会拒绝再次生成，专项测试改用临时目录生成并执行。
+
+同步 Engine 每次绑定独立 UUID Schema。DDL、外键及 `alembic_version` 显式指定 Schema。反射仅比较该 Schema 中的四张目标表，事务内的 `search_path` 限定为 `pg_catalog`。未绑定本次连接和 Schema 时拒绝执行。清理只删本轮的已知表及 Schema，最后用独立连接核验删除结果。
+
+| 验证项 | 真实 PostgreSQL 实测 |
+| --- | --- |
+| `current`、`history`、`heads` | 初始版本 0001，最新版本 0002，单线迁移链。 |
+| `upgrade head` | 两条旧任务均为 version 1，未指定 version 的新任务也获得 1。四张表原有字段值、关联和记录数全部一致。 |
+| `downgrade -1` | 删除 version 列、回退至 0001，保留全部业务记录，含新增任务。 |
+| 再次及重复 `upgrade head` | 恢复至 0002。回退前曾设为 5 的任务重新初始化为 1，重复升级保留现有值。 |
+| `check` | 未检测到需要新增的升级操作。专项另用真实写入检查 NOT NULL、外键、联合唯一及预算 CHECK，并反射索引。 |
+
+`stamp` 只调整数据库的版本标记，跳过 DDL。误用可能让版本号与实际结构不一致。回退只执行脚本定义的反向变更，被删除列中的历史值需依赖备份等方式恢复。`check` 的能力受自动比较范围限制，业务数据和部分约束仍需独立验证。
+
+新增 7 项真实集成测试，原有 146 项回归全部通过。累计 **153 项通过，0 失败，0 跳过**，其中真实集成 71 项、离线 82 项。最终演示及专项创建的 9 个实验 Schema 均已清理，数据库对象与连接清单在全量验证前后保持一致，`pip check` 通过。
+
 ## 第 5.6.7-3 步 · Repository 工程实践
 
 四个 Repository 按方法接收调用方传入的 AsyncSession。用户、任务、审批及工具记录查询可以返回 ORM 对象供 Service 内部使用。DiagnosisService 在 Session 关闭前提取普通字典，任务不存在时返回 `None`。参见 [repositories.py](repositories.py) 和 [services.py](services.py)。

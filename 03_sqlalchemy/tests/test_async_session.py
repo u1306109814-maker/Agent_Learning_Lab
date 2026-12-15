@@ -16,7 +16,8 @@ def run(postgres_password, monkeypatch):
     demo = import_module("03_sqlalchemy.async_session_demo")
 
     def execute(name):
-        result, resources, _ = demo.run_experiment(postgres_password, getattr(demo, name))
+        experiment = getattr(demo, name) if isinstance(name, str) else name
+        result, resources, _ = demo.run_experiment(postgres_password, experiment)
         assert resources == (0, 0, 0)
         return result
 
@@ -43,7 +44,7 @@ def test_crud_in_independent_sessions(run):
     assert result["writes"] == ["INSERT", "UPDATE", "DELETE"]
 
 
-def test_transactions_and_atomic_reservation(run):
+def test_transactions_and_atomic_reservation(run, monkeypatch):
     result = run("transactions")
     original = [("read", "reserved")]
     assert result["inside"] == 4
@@ -55,6 +56,31 @@ def test_transactions_and_atomic_reservation(run):
     assert result["remaining"] == 3
     assert result["reserved"] == (3, [("inspect", "reserved"), *original])
     assert result["writes"] == (["UPDATE"], ["UPDATE", "INSERT"])
+
+    demo = import_module("03_sqlalchemy.async_session_demo")
+    verify = demo.orm.verify_schema_removed
+    removed = []
+    pools = []
+
+    def verify_removal(password, schema):
+        verify(password, schema)
+        removed.append(schema)
+
+    class ExperimentFailed(Exception):
+        pass
+
+    async def fail(factory, engine):
+        pools.append(engine.pool)
+        async with factory.begin() as session:
+            assert await session.scalar(demo.BUDGET) == 5
+            raise ExperimentFailed()
+
+    monkeypatch.setattr(demo.orm, "verify_schema_removed", verify_removal)
+    with pytest.raises(ExperimentFailed):
+        run(fail)
+    assert len(removed) == 1
+    assert len(pools) == 1
+    assert pools[0].checkedout() == pools[0].checkedin() == 0
 
 
 def test_implicit_io_and_detachment(run):
