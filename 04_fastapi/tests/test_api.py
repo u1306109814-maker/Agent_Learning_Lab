@@ -1,15 +1,29 @@
-from pathlib import Path
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
 
 
 @pytest.fixture
-def client(monkeypatch):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+def client():
+    from diagnosis_api.dependencies import get_service
     from diagnosis_api.main import create_app
+    from diagnosis_api.service import MemoryDiagnosisService
 
-    with TestClient(create_app()) as test_client:
+    @asynccontextmanager
+    async def offline_lifespan(app):
+        yield
+
+    memory = MemoryDiagnosisService()
+    replacement = SimpleNamespace(**{
+        name: AsyncMock(wraps=getattr(memory, name)) for name in ("create", "get", "list", "cancel")
+    })
+    app = create_app(lifespan=offline_lifespan)
+    app.state.service = memory
+    app.dependency_overrides[get_service] = lambda: replacement
+    with TestClient(app) as test_client:
         yield test_client
 
 
